@@ -9,6 +9,10 @@ pub struct Enc {
 }
 
 impl Enc {
+    pub(crate) fn emitted_bytes(&self) -> usize {
+        self.out.len()
+    }
+
     pub fn new() -> Self {
         Self::with_capacity(0)
     }
@@ -92,6 +96,11 @@ pub struct Dec<'a> {
 }
 
 impl<'a> Dec<'a> {
+    // Exclude the 128-bit preload: one further read per encoder output byte.
+    pub(crate) fn emitted_bytes(&self) -> usize {
+        self.i - 16
+    }
+
     pub fn open(src: &'a [u8]) -> Result<Self, &'static str> {
         if src.len() < 16 {
             return Err("rc short");
