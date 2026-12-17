@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 
 pub const MAGIC: &[u8; 4] = b"ZMX1";
 pub const VER: u8 = 1;
+pub const DUAL_VER: u8 = 2;
 /// House min() cap. Explicit `lb zmix` may go larger.
 pub const HOUSE_MAX: usize = 1 << 20;
 
@@ -49,7 +50,31 @@ fn squash(d: i32) -> u16 {
     tables().squash[(d + 2048).clamp(0, 4095) as usize]
 }
 
+// Format v2: projected dual ascent once per 256 source bytes. Both actors
+// see the same renormalization count. No timers, machine load or side bits.
+struct Dual {
+    previous: usize,
+    debt: i32,
+    lambda: i32,
+    mu: i32,
+}
+
+impl Dual {
+    fn step(&mut self, emitted: usize, active: usize) -> usize {
+        let rate_error = (emitted - self.previous) as i32 - 160;
+        self.previous = emitted;
+        self.debt = (self.debt + rate_error).clamp(-640, 640);
+        self.lambda = (self.lambda + rate_error + self.debt / 8).clamp(0, 512);
+        self.mu = (self.mu + 32 * (active as i32 - 7)).clamp(0, 512);
+        // Rate pressure buys additional contexts; work pressure retires
+        // them. Keep prefix and first-order models online even at minimum.
+        (7 + (self.lambda - self.mu) / 96).clamp(4, N as i32) as usize
+    }
+}
+
 struct Mix {
+    dual: Option<Dual>,
+    active: usize,
     hist: Vec<u8>,
     hp: Vec<u16>,
     w: [i32; N],
@@ -68,8 +93,15 @@ struct Mix {
 }
 
 impl Mix {
-    fn new() -> Self {
+    fn new(version: u8) -> Self {
         Self {
+            dual: (version == DUAL_VER).then_some(Dual {
+                previous: 0,
+                debt: 0,
+                lambda: 0,
+                mu: 0,
+            }),
+            active: N,
             hist: vec![0u8; HASH],
             hp: vec![1024u16; 256 * N],
             w: [256; N],
@@ -119,7 +151,7 @@ impl Mix {
     fn mix_p(&mut self) -> u16 {
         let mut st = [0i32; N];
         let mut sum = 0i32;
-        for i in 0..N {
+        for &i in self.order().iter().take(self.active) {
             let hist = self.hist[self.h[i]] as usize;
             let p = self.hp[i * 256 + hist].clamp(1, 2047);
             st[i] = stretch(p);
@@ -134,6 +166,15 @@ impl Mix {
         q2
     }
 
+    fn order(&self) -> &'static [usize; N] {
+        if self.dual.is_some() {
+            // Retire the sparse XOR context first; preserve match and word.
+            &[0, 1, 6, 7, 2, 3, 4, 5]
+        } else {
+            &[0, 1, 2, 3, 4, 5, 6, 7]
+        }
+    }
+
     fn update(&mut self, bit: u32) {
         let q = self.last_q;
         let err = if bit == 0 {
@@ -141,8 +182,16 @@ impl Mix {
         } else {
             0 - q as i32
         };
-        for i in 0..N {
-            self.w[i] += (err * self.last_st[i]) >> 16;
+        for &i in self.order().iter().take(self.active) {
+            let gradient = err * self.last_st[i];
+            self.w[i] += if let Some(ctrl) = &self.dual {
+                // Symmetric rounding avoids v1's downward shift bias.
+                // Increase adaptation gain when the rate bucket fills.
+                let scaled = gradient * (256 + ctrl.lambda / 4);
+                (scaled + scaled.signum() * (1 << 23)) / (1 << 24)
+            } else {
+                gradient >> 16
+            };
             self.w[i] = self.w[i].clamp(-8192, 8192);
             let slot = self.h[i];
             let hist = self.hist[slot] as usize;
@@ -179,13 +228,10 @@ impl Mix {
             self.seen.push(byte);
             let n = self.seen.len();
             if n >= 4 {
-                let hx = (u32::from_le_bytes([
-                    self.last[0],
-                    self.last[1],
-                    self.last[2],
-                    self.last[3],
-                ]) as usize)
-                    & (MATCH_N - 1);
+                let hx =
+                    (u32::from_le_bytes([self.last[0], self.last[1], self.last[2], self.last[3]])
+                        as usize)
+                        & (MATCH_N - 1);
                 let old = self.pos[hx] as usize;
                 self.pos[hx] = n as u32;
                 if old >= 1 && old < n {
@@ -206,17 +252,34 @@ impl Mix {
             self.bpos = 0;
         }
     }
+
+    fn finish_byte(&mut self, emitted: usize) {
+        if self.seen.len() % 256 == 0 {
+            if let Some(ctrl) = &mut self.dual {
+                self.active = ctrl.step(emitted, self.active);
+            }
+        }
+    }
 }
 
 pub fn is_zmix(buf: &[u8]) -> bool {
-    buf.len() >= 9 && buf.starts_with(MAGIC) && buf[4] == VER
+    buf.len() >= 9 && buf.starts_with(MAGIC) && matches!(buf[4], VER | DUAL_VER)
 }
 
 pub fn encode(data: &[u8]) -> Option<Vec<u8>> {
-    if data.len() < 64 {
+    let dual = std::env::var("PCC_ZMIX_DUAL").as_deref() == Ok("1");
+    encode_version(data, if dual { DUAL_VER } else { VER })
+}
+
+pub fn encode_dual(data: &[u8]) -> Option<Vec<u8>> {
+    encode_version(data, DUAL_VER)
+}
+
+fn encode_version(data: &[u8], version: u8) -> Option<Vec<u8>> {
+    if data.len() < 64 || data.len() > u32::MAX as usize {
         return None;
     }
-    let out = encode_always(data);
+    let out = encode_inner(data, version);
     if out.len() < data.len() {
         match decode(&out) {
             Ok(back) if back == data => Some(out),
@@ -228,7 +291,16 @@ pub fn encode(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub fn encode_always(data: &[u8]) -> Vec<u8> {
-    let mut m = Mix::new();
+    encode_inner(data, VER)
+}
+
+pub fn encode_dual_always(data: &[u8]) -> Vec<u8> {
+    encode_inner(data, DUAL_VER)
+}
+
+fn encode_inner(data: &[u8], version: u8) -> Vec<u8> {
+    assert!(data.len() <= u32::MAX as usize);
+    let mut m = Mix::new(version);
     let mut e = Enc::new();
     for &b in data {
         for i in (0..8).rev() {
@@ -238,11 +310,12 @@ pub fn encode_always(data: &[u8]) -> Vec<u8> {
             e.bit_p(bit, q);
             m.update(bit);
         }
+        m.finish_byte(e.emitted_bytes());
     }
     let payload = e.finish();
     let mut out = Vec::with_capacity(9 + payload.len());
     out.extend_from_slice(MAGIC);
-    out.push(VER);
+    out.push(version);
     out.extend_from_slice(&(data.len() as u32).to_le_bytes());
     out.extend_from_slice(&payload);
     out
@@ -254,7 +327,7 @@ pub fn decode(buf: &[u8]) -> Result<Vec<u8>, &'static str> {
     }
     let n = u32::from_le_bytes(buf[5..9].try_into().unwrap()) as usize;
     let mut d = Dec::open(&buf[9..])?;
-    let mut m = Mix::new();
+    let mut m = Mix::new(buf[4]);
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         let mut b = 0u8;
@@ -265,6 +338,7 @@ pub fn decode(buf: &[u8]) -> Result<Vec<u8>, &'static str> {
             m.update(bit);
             b |= (bit as u8) << i;
         }
+        m.finish_byte(d.emitted_bytes());
         out.push(b);
     }
     if out.len() != n {
@@ -276,6 +350,45 @@ pub fn decode(buf: &[u8]) -> Result<Vec<u8>, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dual_pressure_and_recovery() {
+        let mut c = Mix::new(DUAL_VER).dual.unwrap();
+        let mut k = c.step(32, 8);
+        assert_eq!(k, 7);
+        assert_eq!((c.lambda, c.mu), (0, 32));
+        for n in 1..=6 {
+            k = c.step(32 + 256 * n, k);
+        }
+        assert!(k > 7 && c.mu > 32);
+        for _ in 0..12 {
+            k = c.step(c.previous, k);
+        }
+        assert_eq!(c.lambda, 0);
+        assert!(k <= 7);
+    }
+
+    #[test]
+    fn versions_and_epoch_boundaries() {
+        let mut x = vec![0; 1024];
+        let mut r = 1u32;
+        for _ in 0..4096 {
+            r = r.wrapping_mul(1664525).wrapping_add(1013904223);
+            x.push((r >> 24) as u8);
+        }
+        x.extend(b"word and word ".repeat(300));
+        for n in [0, 1, 255, 256, 257, 512, 1025, x.len()] {
+            let v1 = encode_always(&x[..n]);
+            let v2 = encode_dual_always(&x[..n]);
+            assert_eq!((v1[4], v2[4]), (1, 2));
+            assert_eq!(decode(&v1).unwrap(), &x[..n]);
+            assert_eq!(decode(&v2).unwrap(), &x[..n]);
+            assert_eq!(v2, encode_dual_always(&x[..n]));
+        }
+        let mut invalid = encode_always(&x);
+        invalid[4] = 3;
+        assert!(decode(&invalid).is_err());
+    }
 
     #[test]
     fn roundtrip_repeat() {

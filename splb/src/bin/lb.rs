@@ -24,6 +24,7 @@ fn usage() -> ! {
     eprintln!("  lb paq   FILE [OUT]         # own PAQ wrap (PCCaq)");
     eprintln!("  lb lzm   FILE [OUT]         # own LZMA-style (not host xz)");
     eprintln!("  lb zmix  FILE [OUT]         # own zpaq-style mixer");
+    eprintln!("  lb zmix-dual FILE [OUT]     # experimental ZMX1 version 2");
     eprintln!("  lb str   FILE [OUT]         # own structure transform");
     eprintln!("  lb nnc   FILE [OUT]         # own online neural predictor");
     eprintln!("  lb fastcm FILE [OUT]        # FastCM residual mixer (empty→skip)");
@@ -414,7 +415,7 @@ fn main() {
                 }
             }
         }
-        "lz" | "paq" | "lzm" | "zmix" | "str" | "nnc" if args.len() == 1 || args.len() == 2 => {
+        "lz" | "paq" | "lzm" | "zmix" | "zmix-dual" | "str" | "nnc" if args.len() == 1 || args.len() == 2 => {
             let raw = fs::read(&args[0]).expect("read");
             let t0 = std::time::Instant::now();
             let got = match cmd.as_str() {
@@ -422,6 +423,7 @@ fn main() {
                 "paq" => splb::wrap::paq_encode(&raw).map(|b| (b, "pcaq")),
                 "lzm" => splb::lzm::encode(&raw).map(|b| (b, "lzm1")),
                 "zmix" => splb::zmix::encode(&raw).map(|b| (b, "zmx1")),
+                "zmix-dual" => splb::zmix::encode_dual(&raw).map(|b| (b, "zmx1")),
                 "str" => splb::structx::encode(&raw).map(|b| (b, "str1")),
                 "nnc" => splb::nnc::encode(&raw).map(|b| (b, "nnc1")),
                 _ => None,
